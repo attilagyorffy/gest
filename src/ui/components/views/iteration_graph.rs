@@ -32,6 +32,8 @@ pub struct GraphTask {
   pub blocked_by: Vec<String>,
   /// Short ID used to render the task's highlighted two-tone identifier.
   pub id_short: String,
+  /// True when this task currently has unfinished blockers.
+  pub is_blocked: bool,
   /// True when this task blocks at least one other task.
   pub is_blocking: bool,
   /// Phase number used to group tasks under phase headers.
@@ -110,6 +112,7 @@ impl Display for Component {
           priority_pad,
           task.prefix_len,
           &task.blocked_by,
+          task.is_blocked,
           task.is_blocking,
         );
         writeln!(f, "  {row}")?;

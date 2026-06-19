@@ -1,5 +1,7 @@
 //! Task list/detail/create/edit/notes handlers.
 
+use std::collections::HashMap;
+
 use askama::Template;
 use axum::{
   body::Bytes,
@@ -509,6 +511,18 @@ async fn build_task_rows(conn: &Connection, tasks: Vec<task::Model>) -> Result<V
   let tags_by_id = repo::tag::for_entities(conn, EntityType::Task, &ids).await?;
   let rels_by_id = repo::relationship::for_entities(conn, EntityType::Task, &ids).await?;
 
+  let mut blocker_ids = Vec::new();
+  for task in &tasks {
+    if let Some(rels) = rels_by_id.get(task.id()) {
+      for blocker_id in blocked_by_ids(task.id(), rels) {
+        if !blocker_ids.contains(&blocker_id) {
+          blocker_ids.push(blocker_id);
+        }
+      }
+    }
+  }
+  let blocker_statuses = repo::task::statuses_by_id(conn, &blocker_ids).await?;
+
   let empty_rels: Vec<relationship::Model> = Vec::new();
   let mut rows = Vec::with_capacity(tasks.len());
   for task in tasks {
@@ -518,7 +532,7 @@ async fn build_task_rows(conn: &Connection, tasks: Vec<task::Model>) -> Result<V
       .map(|ts| ts.iter().map(|t| t.label().to_owned()).collect::<Vec<_>>())
       .unwrap_or_default();
     let rels = rels_by_id.get(&task_id).unwrap_or(&empty_rels);
-    let (is_blocked, blocking, blocked_by_display) = compute_blocking(&task_id, rels);
+    let (is_blocked, blocking, blocked_by_display) = compute_blocking(&task_id, rels, &blocker_statuses);
 
     rows.push(TaskRow {
       task,
@@ -531,29 +545,69 @@ async fn build_task_rows(conn: &Connection, tasks: Vec<task::Model>) -> Result<V
   Ok(rows)
 }
 
+fn blocked_by_ids(task_id: &Id, rels: &[relationship::Model]) -> Vec<Id> {
+  let mut ids = Vec::new();
+
+  for rel in rels {
+    let blocker = match rel.rel_type() {
+      RelationshipType::BlockedBy if rel.source_id() == task_id => Some(rel.target_id()),
+      RelationshipType::Blocks if rel.target_id() == task_id => Some(rel.source_id()),
+      _ => None,
+    };
+
+    if let Some(blocker_id) = blocker {
+      if !ids.contains(blocker_id) {
+        ids.push(blocker_id.clone());
+      }
+    }
+  }
+
+  ids
+}
+
 /// Determine blocked/blocking status and build a display string for "blocked by" tasks.
-fn compute_blocking(task_id: &Id, rels: &[relationship::Model]) -> (bool, bool, String) {
-  let mut is_blocked = false;
+fn compute_blocking(
+  task_id: &Id,
+  rels: &[relationship::Model],
+  blocker_statuses: &HashMap<Id, TaskStatus>,
+) -> (bool, bool, String) {
   let mut blocking = false;
-  let mut blocked_by_ids = Vec::new();
+  let mut blocker_ids = Vec::new();
 
   for rel in rels {
     match rel.rel_type() {
       RelationshipType::BlockedBy if rel.source_id() == task_id => {
-        is_blocked = true;
-        blocked_by_ids.push(rel.target_id().short());
+        if !blocker_ids.contains(rel.target_id()) {
+          blocker_ids.push(rel.target_id().clone());
+        }
+      }
+      RelationshipType::BlockedBy if rel.target_id() == task_id => {
+        blocking = true;
       }
       RelationshipType::Blocks if rel.source_id() == task_id => {
         blocking = true;
+      }
+      RelationshipType::Blocks if rel.target_id() == task_id => {
+        if !blocker_ids.contains(rel.source_id()) {
+          blocker_ids.push(rel.source_id().clone());
+        }
       }
       _ => {}
     }
   }
 
-  let blocked_by_display = if blocked_by_ids.is_empty() {
+  let is_blocked = blocker_ids.iter().any(|id| {
+    blocker_statuses
+      .get(id)
+      .map(|status| !status.is_terminal())
+      .unwrap_or(true)
+  });
+
+  let blocker_shorts: Vec<_> = blocker_ids.iter().map(|id| id.short()).collect();
+  let blocked_by_display = if blocker_shorts.is_empty() {
     String::new()
   } else {
-    format!("blocked by {}", blocked_by_ids.join(", "))
+    format!("blocked by {}", blocker_shorts.join(", "))
   };
 
   (is_blocked, blocking, blocked_by_display)
@@ -612,6 +666,8 @@ async fn load_task_detail(state: &AppState, id: &str) -> Result<TaskDetailData, 
 
   let tags = repo::tag::for_entity(&conn, EntityType::Task, &task_id).await?;
   let rels = repo::relationship::for_entity(&conn, EntityType::Task, &task_id).await?;
+  let blocker_ids = blocked_by_ids(&task_id, &rels);
+  let blocker_statuses = repo::task::statuses_by_id(&conn, &blocker_ids).await?;
 
   let description_html = if task.description().is_empty() {
     String::new()
@@ -619,7 +675,7 @@ async fn load_task_detail(state: &AppState, id: &str) -> Result<TaskDetailData, 
     markdown::render_markdown_to_html(task.description())
   };
 
-  let (is_blocked, blocking, _) = compute_blocking(&task_id, &rels);
+  let (is_blocked, blocking, _) = compute_blocking(&task_id, &rels, &blocker_statuses);
   let display_links = build_display_links(&task_id, &rels);
 
   let timeline_items = timeline::build_timeline(&conn, EntityType::Task, &task_id)
@@ -1169,6 +1225,187 @@ mod tests {
         ),
         (2, 1, 1, 1),
       );
+    }
+
+    #[tokio::test]
+    async fn given_done_blocker_when_loading_task_list_then_dependent_is_not_currently_blocked() {
+      let state = setup().await;
+      let conn = state.store().connect().await.unwrap();
+      let blocker = repo::task::create(
+        &conn,
+        state.project_id(),
+        &task::New {
+          title: "done blocker".into(),
+          status: Some(TaskStatus::Done),
+          ..Default::default()
+        },
+      )
+      .await
+      .unwrap();
+      let dependent = repo::task::create(
+        &conn,
+        state.project_id(),
+        &task::New {
+          title: "dependent list resolved".into(),
+          ..Default::default()
+        },
+      )
+      .await
+      .unwrap();
+      repo::relationship::create(
+        &conn,
+        RelationshipType::Blocks,
+        EntityType::Task,
+        blocker.id(),
+        EntityType::Task,
+        dependent.id(),
+      )
+      .await
+      .unwrap();
+
+      let data = load_task_list(&state, Some("all".into())).await.unwrap();
+      let row = data
+        .rows
+        .iter()
+        .find(|row| row.task.id() == dependent.id())
+        .expect("dependent row should render");
+
+      assert!(!row.is_blocked);
+      assert_eq!(row.blocked_by_display, format!("blocked by {}", blocker.id().short()));
+    }
+
+    #[tokio::test]
+    async fn given_open_blocker_when_loading_task_list_then_dependent_is_currently_blocked() {
+      let state = setup().await;
+      let conn = state.store().connect().await.unwrap();
+      let blocker = repo::task::create(
+        &conn,
+        state.project_id(),
+        &task::New {
+          title: "open blocker".into(),
+          ..Default::default()
+        },
+      )
+      .await
+      .unwrap();
+      let dependent = repo::task::create(
+        &conn,
+        state.project_id(),
+        &task::New {
+          title: "dependent list blocked".into(),
+          ..Default::default()
+        },
+      )
+      .await
+      .unwrap();
+      repo::relationship::create(
+        &conn,
+        RelationshipType::Blocks,
+        EntityType::Task,
+        blocker.id(),
+        EntityType::Task,
+        dependent.id(),
+      )
+      .await
+      .unwrap();
+
+      let data = load_task_list(&state, Some("all".into())).await.unwrap();
+      let row = data
+        .rows
+        .iter()
+        .find(|row| row.task.id() == dependent.id())
+        .expect("dependent row should render");
+
+      assert!(row.is_blocked);
+      assert_eq!(row.blocked_by_display, format!("blocked by {}", blocker.id().short()));
+    }
+  }
+
+  mod load_task_detail {
+    use super::*;
+
+    #[tokio::test]
+    async fn given_done_blocker_when_loading_task_detail_then_dependent_is_not_currently_blocked() {
+      let state = setup().await;
+      let conn = state.store().connect().await.unwrap();
+      let blocker = repo::task::create(
+        &conn,
+        state.project_id(),
+        &task::New {
+          title: "detail done blocker".into(),
+          status: Some(TaskStatus::Done),
+          ..Default::default()
+        },
+      )
+      .await
+      .unwrap();
+      let dependent = repo::task::create(
+        &conn,
+        state.project_id(),
+        &task::New {
+          title: "detail dependent resolved".into(),
+          ..Default::default()
+        },
+      )
+      .await
+      .unwrap();
+      repo::relationship::create(
+        &conn,
+        RelationshipType::Blocks,
+        EntityType::Task,
+        blocker.id(),
+        EntityType::Task,
+        dependent.id(),
+      )
+      .await
+      .unwrap();
+
+      let data = load_task_detail(&state, &dependent.id().to_string()).await.unwrap();
+
+      assert!(!data.is_blocked);
+      assert!(!data.blocking);
+    }
+
+    #[tokio::test]
+    async fn given_in_progress_blocker_when_loading_task_detail_then_dependent_is_currently_blocked() {
+      let state = setup().await;
+      let conn = state.store().connect().await.unwrap();
+      let blocker = repo::task::create(
+        &conn,
+        state.project_id(),
+        &task::New {
+          title: "detail in-progress blocker".into(),
+          status: Some(TaskStatus::InProgress),
+          ..Default::default()
+        },
+      )
+      .await
+      .unwrap();
+      let dependent = repo::task::create(
+        &conn,
+        state.project_id(),
+        &task::New {
+          title: "detail dependent blocked".into(),
+          ..Default::default()
+        },
+      )
+      .await
+      .unwrap();
+      repo::relationship::create(
+        &conn,
+        RelationshipType::Blocks,
+        EntityType::Task,
+        blocker.id(),
+        EntityType::Task,
+        dependent.id(),
+      )
+      .await
+      .unwrap();
+
+      let data = load_task_detail(&state, &dependent.id().to_string()).await.unwrap();
+
+      assert!(data.is_blocked);
+      assert!(!data.blocking);
     }
   }
 

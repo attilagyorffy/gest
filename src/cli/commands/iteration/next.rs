@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, collections::HashMap};
+use std::cmp::Ordering;
 
 use clap::Args;
 
@@ -46,11 +46,6 @@ impl Command {
 
     let rows = repo::iteration::tasks_with_phase(&conn, &id).await?;
 
-    // Build a status lookup for all iteration tasks (id_short → status) so we
-    // can check whether blockers have reached a terminal state without extra queries.
-    let status_map: HashMap<&str, &str> = rows.iter().map(|r| (r.id_short.as_str(), r.status.as_str())).collect();
-
-    // Filter to open, unblocked tasks using the batch-loaded blocking data.
     struct Candidate<'a> {
       full_id: &'a str,
       id_short: &'a str,
@@ -58,33 +53,15 @@ impl Command {
       priority: Option<u8>,
     }
 
-    let mut candidates = Vec::new();
-    for row in &rows {
-      if row.status != "open" {
-        continue;
-      }
-
-      // A task is blocked if any of its blockers are non-terminal.
-      let blocked = row.blocked_by.iter().any(|blocker_short| {
-        status_map
-          .get(blocker_short.as_str())
-          .map(|s| {
-            // Parse to TaskStatus to check terminality
-            s.parse::<TaskStatus>().map(|ts| !ts.is_terminal()).unwrap_or(true)
-          })
-          // Blocker not in this iteration — conservatively treat as blocking
-          .unwrap_or(true)
-      });
-
-      if !blocked {
-        candidates.push(Candidate {
-          full_id: &row.id,
-          id_short: &row.id_short,
-          phase: row.phase,
-          priority: row.priority,
-        });
-      }
-    }
+    let mut candidates: Vec<_> = repo::iteration::available_task_rows(&rows)
+      .into_iter()
+      .map(|row| Candidate {
+        full_id: &row.id,
+        id_short: &row.id_short,
+        phase: row.phase,
+        priority: row.priority,
+      })
+      .collect();
 
     // Sort by phase ascending, then priority ascending (lower number = higher priority)
     candidates.sort_by(|a, b| {

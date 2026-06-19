@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, str::FromStr};
 
 use chrono::Utc;
 use libsql::{Connection, Value};
@@ -7,7 +7,7 @@ use crate::{
   store::{
     Error,
     model::{
-      primitives::Id,
+      primitives::{Id, TaskStatus as TaskStatusModel},
       task::{Filter, Model, New, Patch},
     },
     repo::iteration::StatusCounts,
@@ -281,6 +281,33 @@ pub async fn status_counts(conn: &Connection, project_id: &Id) -> Result<StatusC
     }
   }
   Ok(counts)
+}
+
+/// Return task statuses keyed by id for a batch of tasks.
+pub async fn statuses_by_id(conn: &Connection, ids: &[Id]) -> Result<HashMap<Id, TaskStatusModel>, Error> {
+  log::debug!("repo::task::statuses_by_id");
+  let mut statuses = HashMap::new();
+  if ids.is_empty() {
+    return Ok(statuses);
+  }
+
+  let placeholders = (1..=ids.len())
+    .map(|i| format!("?{i}"))
+    .collect::<Vec<_>>()
+    .join(", ");
+  let sql = format!("SELECT id, status FROM tasks WHERE id IN ({placeholders})");
+  let params: Vec<Value> = ids.iter().map(|id| Value::from(id.to_string())).collect();
+
+  let mut rows = conn.query(&sql, libsql::params_from_iter(params)).await?;
+  while let Some(row) = rows.next().await? {
+    let id_raw: String = row.get(0)?;
+    let status_raw: String = row.get(1)?;
+    let id = Id::from_str(&id_raw).map_err(Error::InvalidValue)?;
+    let status = status_raw.parse::<TaskStatusModel>().map_err(Error::InvalidValue)?;
+    statuses.insert(id, status);
+  }
+
+  Ok(statuses)
 }
 
 async fn collect_ids(conn: &Connection, sql: &str, project_id: &Id) -> Result<Vec<String>, Error> {

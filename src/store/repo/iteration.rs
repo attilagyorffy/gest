@@ -8,7 +8,7 @@ use crate::{
     Error,
     model::{
       iteration::{Filter, Model, New, Patch},
-      primitives::{Id, IterationStatus},
+      primitives::{Id, IterationStatus, TaskStatus},
     },
   },
   ui::components::{prefix_lengths_two_tier, unique_prefix_length_for_id},
@@ -20,6 +20,8 @@ pub(super) const SELECT_COLUMNS: &str = "\
 
 /// A task's summary info within an iteration context.
 pub struct IterationTaskRow {
+  /// Short ids of unfinished tasks that currently block this task.
+  pub active_blockers: Vec<String>,
   /// Short ids of tasks that block this task (empty when no blockers exist).
   pub blocked_by: Vec<String>,
   /// Full task id.
@@ -36,6 +38,27 @@ pub struct IterationTaskRow {
   pub status: String,
   /// Task title.
   pub title: String,
+}
+
+impl IterationTaskRow {
+  /// True when any dependency edge points at an unfinished blocker.
+  pub fn is_blocked(&self) -> bool {
+    !self.active_blockers.is_empty()
+  }
+
+  /// True when the task has not reached a terminal lifecycle state.
+  pub fn is_incomplete(&self) -> bool {
+    self
+      .status
+      .parse::<TaskStatus>()
+      .map(|status| !status.is_terminal())
+      .unwrap_or(true)
+  }
+
+  /// True when the task is open and can be considered for claiming.
+  pub fn is_open(&self) -> bool {
+    self.status.parse::<TaskStatus>() == Ok(TaskStatus::Open)
+  }
 }
 
 /// Status counts for tasks in an iteration.
@@ -56,6 +79,7 @@ pub struct StatusCounts {
 /// Batched blocker/blocking lookup for a single task inside an iteration.
 #[derive(Default)]
 struct BlockingInfo {
+  active_blockers: Vec<String>,
   blockers: Vec<String>,
   is_blocking: bool,
 }
@@ -94,15 +118,6 @@ pub async fn all(conn: &Connection, project_id: &Id, filter: &Filter) -> Result<
     idx += 1;
   }
 
-  if filter.has_available {
-    conditions.push(
-      "id IN (SELECT it.iteration_id FROM iteration_tasks it \
-        INNER JOIN tasks t ON t.id = it.task_id \
-        WHERE t.status = 'open')"
-        .to_string(),
-    );
-  }
-
   if let Some(tag) = &filter.tag {
     conditions.push(format!(
       "id IN (SELECT et.entity_id FROM entity_tags et \
@@ -121,6 +136,17 @@ pub async fn all(conn: &Connection, project_id: &Id, filter: &Filter) -> Result<
   while let Some(row) = rows.next().await? {
     iterations.push(Model::try_from(row)?);
   }
+
+  if filter.has_available {
+    let mut available = Vec::new();
+    for iteration in iterations {
+      if has_available_task(conn, iteration.id()).await? {
+        available.push(iteration);
+      }
+    }
+    return Ok(available);
+  }
+
   Ok(iterations)
 }
 
@@ -432,6 +458,7 @@ pub async fn tasks_with_phase(conn: &Connection, iteration_id: &Id) -> Result<Ve
     let phase: i64 = row.get(4)?;
     let id_short = Id::from_str(&full_id).map_err(Error::InvalidValue)?.short();
     result.push(IterationTaskRow {
+      active_blockers: Vec::new(),
       blocked_by: Vec::new(),
       id: full_id.clone(),
       id_short,
@@ -460,11 +487,50 @@ pub async fn tasks_with_phase(conn: &Connection, iteration_id: &Id) -> Result<Ve
             .map_err(Error::InvalidValue)
         })
         .collect::<Result<Vec<_>, _>>()?;
+      row.active_blockers = info
+        .active_blockers
+        .iter()
+        .map(|id| {
+          Id::from_str(id)
+            .map(|parsed| parsed.short())
+            .map_err(Error::InvalidValue)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
       row.is_blocking = info.is_blocking;
     }
   }
 
   Ok(result)
+}
+
+/// Return the earliest phase that still contains unfinished work.
+pub fn active_phase(rows: &[IterationTaskRow]) -> Option<u32> {
+  rows
+    .iter()
+    .filter(|row| row.is_incomplete())
+    .map(|row| row.phase)
+    .min()
+}
+
+/// Return open, unblocked task rows from the active phase.
+///
+/// This preserves same-phase parallelism: once one phase task is claimed, the
+/// remaining open siblings in that phase are still available. Later phases
+/// only become available after every task in the active phase is terminal.
+pub fn available_task_rows(rows: &[IterationTaskRow]) -> Vec<&IterationTaskRow> {
+  let Some(phase) = active_phase(rows) else {
+    return Vec::new();
+  };
+
+  rows
+    .iter()
+    .filter(|row| row.phase == phase && row.is_open() && !row.is_blocked())
+    .collect()
+}
+
+async fn has_available_task(conn: &Connection, iteration_id: &Id) -> Result<bool, Error> {
+  let rows = tasks_with_phase(conn, iteration_id).await?;
+  Ok(!available_task_rows(&rows).is_empty())
 }
 
 /// Return the minimum unique prefix length over all active iterations (status
@@ -497,7 +563,10 @@ pub async fn shortest_all_prefix(conn: &Connection, project_id: &Id) -> Result<u
 async fn resolve_blocking_batch(conn: &Connection, iteration_id: &Id) -> Result<HashMap<String, BlockingInfo>, Error> {
   let mut rows = conn
     .query(
-      "SELECT r.source_id, r.target_id, r.rel_type FROM relationships r \
+      "SELECT r.source_id, source.status, r.target_id, target.status, r.rel_type \
+        FROM relationships r \
+        LEFT JOIN tasks source ON source.id = r.source_id \
+        LEFT JOIN tasks target ON target.id = r.target_id \
         WHERE r.source_type = 'task' AND r.target_type = 'task' \
           AND r.rel_type IN ('blocks', 'blocked-by') \
           AND (\
@@ -511,16 +580,29 @@ async fn resolve_blocking_batch(conn: &Connection, iteration_id: &Id) -> Result<
   let mut map: HashMap<String, BlockingInfo> = HashMap::new();
   while let Some(row) = rows.next().await? {
     let source_id: String = row.get(0)?;
-    let target_id: String = row.get(1)?;
-    let rel_type: String = row.get(2)?;
-    let (blocker, blocked) = match rel_type.as_str() {
-      "blocks" => (source_id, target_id),
-      "blocked-by" => (target_id, source_id),
+    let source_status: Option<String> = row.get(1)?;
+    let target_id: String = row.get(2)?;
+    let target_status: Option<String> = row.get(3)?;
+    let rel_type: String = row.get(4)?;
+    let (blocker, blocker_status, blocked) = match rel_type.as_str() {
+      "blocks" => (source_id, source_status, target_id),
+      "blocked-by" => (target_id, target_status, source_id),
       _ => continue,
     };
+    let active = blocker_status
+      .as_deref()
+      .and_then(|status| status.parse::<TaskStatus>().ok())
+      .map(|status| !status.is_terminal())
+      .unwrap_or(true);
 
     map.entry(blocker.clone()).or_default().is_blocking = true;
-    map.entry(blocked).or_default().blockers.push(blocker);
+    let info = map.entry(blocked).or_default();
+    if !info.blockers.contains(&blocker) {
+      info.blockers.push(blocker.clone());
+    }
+    if active && !info.active_blockers.contains(&blocker) {
+      info.active_blockers.push(blocker);
+    }
   }
 
   Ok(map)

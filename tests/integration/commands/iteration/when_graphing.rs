@@ -43,6 +43,132 @@ fn normalize_ids(s: &str) -> String {
   result
 }
 
+fn line_containing<'a>(output: &'a str, needle: &str) -> &'a str {
+  output
+    .lines()
+    .find(|line| line.contains(needle))
+    .unwrap_or_else(|| panic!("missing line containing {needle:?} in:\n{output}"))
+}
+
+#[test]
+fn given_done_blocker_when_graphing_then_dependency_edge_does_not_override_open_status() {
+  let g = GestCmd::new();
+  let iter_id = g.create_iteration("Sprint");
+  let blocker = g.create_task("done blocker");
+  let dependent = g.create_task("dependent task");
+  g.block_task(&blocker, &dependent);
+  g.complete_task(&blocker);
+  g.cmd()
+    .args(["iteration", "add", &iter_id, &blocker])
+    .assert()
+    .success();
+  g.cmd()
+    .args(["iteration", "add", &iter_id, &dependent])
+    .assert()
+    .success();
+
+  let out = graph(&g, &iter_id);
+  let dependent_line = line_containing(&out, "dependent task");
+
+  assert!(
+    dependent_line.contains("\u{25CB} open"),
+    "resolved dependency should leave task open: {dependent_line}"
+  );
+  assert!(
+    dependent_line.contains("blocked-by"),
+    "durable dependency edge should still render: {dependent_line}"
+  );
+  assert!(
+    !dependent_line.contains("\u{2297} blocked"),
+    "resolved dependency should not render as currently blocked: {dependent_line}"
+  );
+}
+
+#[test]
+fn given_cancelled_blocker_when_graphing_then_dependency_edge_does_not_override_open_status() {
+  let g = GestCmd::new();
+  let iter_id = g.create_iteration("Sprint");
+  let blocker = g.create_task("cancelled blocker");
+  let dependent = g.create_task("dependent task");
+  g.block_task(&blocker, &dependent);
+  g.cancel_task(&blocker);
+  g.cmd()
+    .args(["iteration", "add", &iter_id, &blocker])
+    .assert()
+    .success();
+  g.cmd()
+    .args(["iteration", "add", &iter_id, &dependent])
+    .assert()
+    .success();
+
+  let out = graph(&g, &iter_id);
+  let dependent_line = line_containing(&out, "dependent task");
+
+  assert!(
+    dependent_line.contains("\u{25CB} open"),
+    "cancelled blocker should leave task open: {dependent_line}"
+  );
+  assert!(
+    dependent_line.contains("blocked-by"),
+    "durable dependency edge should still render: {dependent_line}"
+  );
+  assert!(
+    !dependent_line.contains("\u{2297} blocked"),
+    "cancelled blocker should not render as currently blocked: {dependent_line}"
+  );
+}
+
+#[test]
+fn given_open_blocker_when_graphing_then_dependent_renders_as_blocked() {
+  let g = GestCmd::new();
+  let iter_id = g.create_iteration("Sprint");
+  let blocker = g.create_task("open blocker");
+  let dependent = g.create_task("dependent task");
+  g.block_task(&blocker, &dependent);
+  g.cmd()
+    .args(["iteration", "add", &iter_id, &blocker])
+    .assert()
+    .success();
+  g.cmd()
+    .args(["iteration", "add", &iter_id, &dependent])
+    .assert()
+    .success();
+
+  let out = graph(&g, &iter_id);
+  let dependent_line = line_containing(&out, "dependent task");
+
+  assert!(
+    dependent_line.contains("\u{2297} blocked"),
+    "unfinished blocker should render as currently blocked: {dependent_line}"
+  );
+}
+
+#[test]
+fn given_in_progress_blocker_when_graphing_then_dependent_renders_as_blocked() {
+  let g = GestCmd::new();
+  let iter_id = g.create_iteration("Sprint");
+  let blocker = g.create_task("claimed blocker");
+  let dependent = g.create_task("dependent task");
+  g.block_task(&blocker, &dependent);
+  g.claim_task(&blocker);
+  g.cmd()
+    .args(["iteration", "add", &iter_id, &blocker])
+    .assert()
+    .success();
+  g.cmd()
+    .args(["iteration", "add", &iter_id, &dependent])
+    .assert()
+    .success();
+
+  let out = graph(&g, &iter_id);
+  let dependent_line = line_containing(&out, "dependent task");
+
+  assert!(
+    dependent_line.contains("\u{2297} blocked"),
+    "in-progress blocker should render as currently blocked: {dependent_line}"
+  );
+}
+
 #[test]
 fn it_renders_a_blocked_task_with_blocked_and_blocking_indicators() {
   let g = GestCmd::new();

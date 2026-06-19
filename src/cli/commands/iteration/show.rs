@@ -43,9 +43,13 @@ impl Command {
       .map(|m| m as usize + 1)
       .unwrap_or(0);
     let status_counts = repo::iteration::task_status_counts(&conn, iteration.id()).await?;
+    let tasks = repo::iteration::tasks_with_phase(&conn, iteration.id()).await?;
 
     let counts = TaskCounts {
-      blocked: status_counts.cancelled as usize,
+      blocked: tasks
+        .iter()
+        .filter(|task| task.is_incomplete() && task.is_blocked())
+        .count(),
       done: status_counts.done as usize,
       in_progress: status_counts.in_progress as usize,
       open: status_counts.open as usize,

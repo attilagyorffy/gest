@@ -37,6 +37,7 @@ impl Command {
           serde_json::json!({
             "blocked_by": t.blocked_by,
             "id": t.id_short,
+            "is_blocked": t.is_blocked(),
             "is_blocking": t.is_blocking,
             "phase": t.phase,
             "priority": t.priority,
@@ -68,6 +69,7 @@ impl Command {
       .map(|(i, t)| GraphTask {
         blocked_by: t.blocked_by.clone(),
         id_short: t.id_short.clone(),
+        is_blocked: t.is_blocked(),
         is_blocking: t.is_blocking,
         phase: t.phase,
         prefix_len: prefix_lengths[i],

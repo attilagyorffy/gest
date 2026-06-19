@@ -1,5 +1,146 @@
 use crate::support::helpers::GestCmd;
 
+fn add_task_to_phase(g: &GestCmd, iter_id: &str, task_id: &str, phase: u32) {
+  let phase = phase.to_string();
+  g.cmd()
+    .args(["iteration", "add", iter_id, task_id, "--phase", &phase])
+    .assert()
+    .success();
+}
+
+#[test]
+fn given_in_progress_task_in_active_phase_when_next_then_later_phase_is_not_offered() {
+  let g = GestCmd::new();
+  let iter_id = g.create_iteration("gated sprint");
+  let phase_one = g.create_task("phase one in progress");
+  let phase_two = g.create_task("phase two open");
+  add_task_to_phase(&g, &iter_id, &phase_one, 1);
+  add_task_to_phase(&g, &iter_id, &phase_two, 2);
+  g.claim_task(&phase_one);
+
+  let output = g
+    .cmd()
+    .args(["iteration", "next", &iter_id])
+    .output()
+    .expect("iteration next failed");
+
+  assert!(
+    !output.status.success(),
+    "later phase should not be available while active phase is in progress"
+  );
+  assert_eq!(
+    output.status.code(),
+    Some(75),
+    "gated iteration should report no available task, got {:?}",
+    output.status.code()
+  );
+}
+
+#[test]
+fn given_two_open_tasks_in_active_phase_when_one_is_claimed_then_next_offers_the_other() {
+  let g = GestCmd::new();
+  let iter_id = g.create_iteration("parallel sprint");
+  let first = g.create_task("first active task");
+  let second = g.create_task("second active task");
+  add_task_to_phase(&g, &iter_id, &first, 1);
+  add_task_to_phase(&g, &iter_id, &second, 1);
+  g.claim_task(&first);
+
+  let output = g
+    .cmd()
+    .args(["iteration", "next", &iter_id])
+    .output()
+    .expect("iteration next failed");
+
+  assert!(
+    output.status.success(),
+    "open sibling in active phase should remain available: {}",
+    String::from_utf8_lossy(&output.stderr)
+  );
+  let stdout = String::from_utf8_lossy(&output.stdout);
+  assert!(stdout.contains("second active task"), "got: {stdout}");
+}
+
+#[test]
+fn given_terminal_active_phase_when_next_then_next_phase_is_offered() {
+  let g = GestCmd::new();
+  let iter_id = g.create_iteration("sequential sprint");
+  let phase_one = g.create_task("phase one done");
+  let phase_two = g.create_task("phase two next");
+  add_task_to_phase(&g, &iter_id, &phase_one, 1);
+  add_task_to_phase(&g, &iter_id, &phase_two, 2);
+  g.complete_task(&phase_one);
+
+  let output = g
+    .cmd()
+    .args(["iteration", "next", &iter_id])
+    .output()
+    .expect("iteration next failed");
+
+  assert!(
+    output.status.success(),
+    "next phase should be available after active phase is terminal: {}",
+    String::from_utf8_lossy(&output.stderr)
+  );
+  let stdout = String::from_utf8_lossy(&output.stdout);
+  assert!(stdout.contains("phase two next"), "got: {stdout}");
+}
+
+#[test]
+fn given_done_blocker_in_active_phase_when_next_then_dependent_is_available() {
+  let g = GestCmd::new();
+  let iter_id = g.create_iteration("resolved dependency sprint");
+  let blocker = g.create_task("finished blocker");
+  let dependent = g.create_task("dependent ready");
+  g.block_task(&blocker, &dependent);
+  g.complete_task(&blocker);
+  add_task_to_phase(&g, &iter_id, &blocker, 1);
+  add_task_to_phase(&g, &iter_id, &dependent, 1);
+
+  let output = g
+    .cmd()
+    .args(["iteration", "next", &iter_id])
+    .output()
+    .expect("iteration next failed");
+
+  assert!(
+    output.status.success(),
+    "dependent should be available once blocker is done: {}",
+    String::from_utf8_lossy(&output.stderr)
+  );
+  let stdout = String::from_utf8_lossy(&output.stdout);
+  assert!(stdout.contains("dependent ready"), "got: {stdout}");
+}
+
+#[test]
+fn given_open_blocker_in_active_phase_when_next_then_dependent_is_not_available() {
+  let g = GestCmd::new();
+  let iter_id = g.create_iteration("active dependency sprint");
+  let blocker = g.create_task("unfinished blocker");
+  let dependent = g.create_task("dependent blocked");
+  g.block_task(&blocker, &dependent);
+  add_task_to_phase(&g, &iter_id, &blocker, 1);
+  add_task_to_phase(&g, &iter_id, &dependent, 1);
+
+  let output = g
+    .cmd()
+    .args(["iteration", "next", &iter_id])
+    .output()
+    .expect("iteration next failed");
+
+  assert!(
+    output.status.success(),
+    "blocker itself should be available: {}",
+    String::from_utf8_lossy(&output.stderr)
+  );
+  let stdout = String::from_utf8_lossy(&output.stdout);
+  assert!(stdout.contains("unfinished blocker"), "got: {stdout}");
+  assert!(
+    !stdout.contains("dependent blocked"),
+    "dependent should not be offered while blocker is open: {stdout}"
+  );
+}
+
 #[test]
 fn it_shows_next_unblocked_task() {
   let g = GestCmd::new();
